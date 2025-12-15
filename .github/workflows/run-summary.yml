@@ -1,0 +1,107 @@
+name: Run Daily Ideas Summary
+
+on:
+  schedule:
+    - cron: '0 14 * * *'  # UTC 时间 14:00 = 北京时间 22:00
+  workflow_dispatch:  # 支持手动测试
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      - name: Get ideas from Notion
+        run: |
+          # 配置 Notion API Key 和 Database ID
+          NOTION_KEY="your_notion_integration_token"
+          DB_ID="your_database_id"
+
+          # 获取当天想法
+          curl -X POST https://api.notion.com/v1/databases/$DB_ID/query \
+            -H "Authorization: Bearer $NOTION_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Notion-Version: 2022-06-28" \
+            -d '{
+              "filter": {
+                "property": "日期",
+                "date": {
+                  "equals": "'$(date +%Y-%m-%d)'"
+                }
+              }
+            }' | jq -r '.results[].properties."内容".title[0].plain_text' > ideas.txt
+
+      - name: Call Qwen API for summarization
+        run: |
+          # 配置 DashScope API Key
+          DASHSCOPE_KEY="your_dashscope_api_key"
+
+          # 读取想法并调用 Qwen
+          IDEAS=$(cat ideas.txt | paste -sd "\n- ")
+          
+          curl -X POST https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation \
+            -H "Authorization: Bearer $DASHSCOPE_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "model": "qwen-max",
+              "input": {
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "你是一位思维整理专家。请将以下用户今天记录的碎片想法进行分析整理，要求：\n1. 按主题聚类（如：产品创意、情绪反思、工作问题等）\n2. 提炼每个主题的核心观点\n3. 用 Markdown 格式输出一份「$(date +%Y-%m-%d) 思考日报」\n\n想法列表：\n- $IDEAS"
+                  }
+                ]
+              },
+              "parameters": {
+                "result_format": "message"
+              }
+            }' | jq -r '.output.choices[0].message.content' > summary.md
+
+      - name: Create summary page in Notion
+        run: |
+          SUMMARY=$(cat summary.md)
+          
+          curl -X POST https://api.notion.com/v1/pages \
+            -H "Authorization: Bearer $NOTION_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Notion-Version: 2022-06-28" \
+            -d '{
+              "parent": {
+                "database_id": "your_summary_database_id"
+              },
+              "properties": {
+                "标题": {
+                  "title": [
+                    {
+                      "text": {
+                        "content": "$(date +%Y-%m-%d) 思考日报"
+                      }
+                    }
+                  ]
+                },
+                "日期": {
+                  "date": {
+                    "start": "'$(date +%Y-%m-%d)'"
+                  }
+                }
+              },
+              "children": [
+                {
+                  "object": "block",
+                  "type": "paragraph",
+                  "paragraph": {
+                    "rich_text": [
+                      {
+                        "type": "text",
+                        "text": {
+                          "content": "$SUMMARY"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }'
